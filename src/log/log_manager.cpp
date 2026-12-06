@@ -1,5 +1,9 @@
 #include "log/log_manager.h"
 
+#include <algorithm>
+#include <functional>
+#include <vector>
+
 #include "common/exceptions.h"
 #include "log/log_records/log_records.h"
 
@@ -177,6 +181,18 @@ void LogManager::Rollback(xid_t xid) {
   // 通过 LogRecord::DeserializeFrom 函数解析日志
   // 调用日志的 Undo 函数
   // LAB 2 BEGIN
+  auto active = att_.find(xid);
+  if (active == att_.end()) {
+    throw DbException(std::to_string(xid) + " does not exist in att (in Rollback)");
+  }
+
+  lsn_t lsn = active->second;
+  while (lsn != NULL_LSN) {
+    // 从最后一条日志开始沿 prev_lsn 反向执行 Undo，最终恢复事务前状态。
+    auto log_record = ReadLog(lsn);
+    log_record->Undo(*buffer_pool_, *catalog_, *this, log_record->GetLSN());
+    lsn = log_record->GetPrevLSN();
+  }
 }
 
 void LogManager::Recover() {
@@ -249,16 +265,152 @@ void LogManager::Analyze() {
   // 根据 Checkpoint 日志恢复脏页表、活跃事务表等元信息
   // 必要时调用 transaction_manager_.SetNextXid 来恢复事务 id
   // LAB 2 BEGIN
+  att_.clear();
+  dpt_.clear();
+
+  // 阻塞检查点的 EndCheckpointLog 保存了当时的 ATT 和 DPT。
+  // 先找到 master record 指向的检查点终点，恢复这两张表作为分析起点。
+  lsn_t scan_lsn = FIRST_LSN;
+  if (disk_.FileExists(MASTER_RECORD_NAME)) {
+    lsn_t lsn = checkpoint_lsn;
+    while (lsn < next_lsn_) {
+      auto log_record = ReadLog(lsn);
+      if (log_record->GetType() == LogType::END_CHECKPOINT) {
+        auto checkpoint = std::dynamic_pointer_cast<EndCheckpointLog>(log_record);
+        att_ = checkpoint->GetATT();
+        dpt_ = checkpoint->GetDPT();
+        scan_lsn = lsn + log_record->GetSize();
+        break;
+      }
+      lsn += log_record->GetSize();
+    }
+  }
+
+  xid_t max_xid = 0;
+  lsn_t lsn = scan_lsn;
+  while (lsn < next_lsn_) {
+    // 检查点之后继续正序扫描：BEGIN 加入 ATT，提交/回滚移除 ATT，
+    // 页面日志更新事务最后 LSN，并在页面首次变脏时记录 recLSN。
+    auto log_record = ReadLog(lsn);
+    const xid_t xid = log_record->GetXid();
+    if (xid != NULL_XID && xid > max_xid) {
+      max_xid = xid;
+    }
+
+    switch (log_record->GetType()) {
+      case LogType::BEGIN:
+        att_[xid] = lsn;
+        break;
+      case LogType::COMMIT:
+      case LogType::ROLLBACK:
+        att_.erase(xid);
+        break;
+      case LogType::INSERT: {
+        att_[xid] = lsn;
+        auto insert_log = std::dynamic_pointer_cast<InsertLog>(log_record);
+        const TablePageid page{insert_log->GetOid(), insert_log->GetPageId()};
+        if (dpt_.find(page) == dpt_.end()) {
+          dpt_[page] = lsn;
+        }
+        break;
+      }
+      case LogType::DELETE: {
+        att_[xid] = lsn;
+        auto delete_log = std::dynamic_pointer_cast<DeleteLog>(log_record);
+        const TablePageid page{delete_log->GetOid(), delete_log->GetPageId()};
+        if (dpt_.find(page) == dpt_.end()) {
+          dpt_[page] = lsn;
+        }
+        break;
+      }
+      case LogType::NEW_PAGE: {
+        att_[xid] = lsn;
+        auto new_page_log = std::dynamic_pointer_cast<NewPageLog>(log_record);
+        const TablePageid page{new_page_log->GetOid(), new_page_log->GetPageId()};
+        if (dpt_.find(page) == dpt_.end()) {
+          dpt_[page] = lsn;
+        }
+        if (new_page_log->GetPrevPageId() != NULL_PAGE_ID) {
+          const TablePageid prev_page{new_page_log->GetOid(), new_page_log->GetPrevPageId()};
+          if (dpt_.find(prev_page) == dpt_.end()) {
+            dpt_[prev_page] = lsn;
+          }
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    lsn += log_record->GetSize();
+  }
+
+  if (max_xid != 0) {
+    // 崩溃时 control 文件可能未更新，用日志中观察到的最大 xid 防止事务号复用。
+    transaction_manager_.SetNextXid(max_xid + 1);
+  }
 }
 
 void LogManager::Redo() {
   // 正序读取日志，调用日志记录的 Redo 函数
   // LAB 2 BEGIN
+  if (dpt_.empty()) {
+    return;
+  }
+
+  // 只需从所有脏页中最小的 recLSN 开始重做，检查点之前的干净历史无需重放。
+  lsn_t redo_lsn = NULL_LSN;
+  for (const auto &[page, rec_lsn] : dpt_) {
+    if (redo_lsn == NULL_LSN || rec_lsn < redo_lsn) {
+      redo_lsn = rec_lsn;
+    }
+  }
+
+  lsn_t lsn = redo_lsn;
+  while (lsn < next_lsn_) {
+    // 页面级 Redo 还会比较 PageLSN，避免重复应用已经落盘的修改。
+    auto log_record = ReadLog(lsn);
+    log_record->Redo(*buffer_pool_, *catalog_, *this);
+    lsn += log_record->GetSize();
+  }
 }
 
 void LogManager::Undo() {
   // 根据活跃事务表，将所有活跃事务回滚
   // LAB 2 BEGIN
+  std::vector<std::pair<lsn_t, xid_t>> active_transactions;
+  for (const auto &[xid, last_lsn] : att_) {
+    active_transactions.emplace_back(last_lsn, xid);
+  }
+  // 多个未提交事务按最后一条日志从新到旧回滚，符合整体逆日志顺序。
+  std::sort(active_transactions.begin(), active_transactions.end(), std::greater<>());
+
+  for (const auto &[last_lsn, xid] : active_transactions) {
+    (void)last_lsn;
+    Rollback(xid);
+  }
+  att_.clear();
+  dpt_.clear();
+}
+
+std::shared_ptr<LogRecord> LogManager::ReadLog(lsn_t lsn) {
+  if (lsn == NULL_LSN) {
+    throw DbException("Invalid LSN in LogManager::ReadLog");
+  }
+  if (lsn > flushed_lsn_) {
+    // 尚未刷盘的日志仍以对象形式保存在内存中，不需要再序列化和反序列化。
+    std::shared_lock lock(log_buffer_mutex_);
+    for (const auto &log_record : log_buffer_) {
+      if (log_record->GetLSN() == lsn) {
+        return log_record;
+      }
+    }
+    throw DbException("Log record with LSN " + std::to_string(lsn) + " not found in log buffer");
+  }
+
+  // 已刷盘日志按记录类型反序列化；MAX_LOG_SIZE 保证一条记录一定落在读取范围内。
+  std::unique_ptr<char[]> data(new char[MAX_LOG_SIZE]);
+  disk_.ReadLog(lsn, MAX_LOG_SIZE, data.get());
+  return LogRecord::DeserializeFrom(lsn, data.get());
 }
 
 }  // namespace huadb

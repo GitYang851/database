@@ -26,6 +26,8 @@ class Table {
 
   // 获取表的第一个页面的页面号
   pageid_t GetFirstPageId() const;
+  // 设置第一个页面，用于恢复过程中重建页链
+  void SetFirstPageId(pageid_t page_id);
 
   oid_t GetOid() const;
   oid_t GetDbOid() const;

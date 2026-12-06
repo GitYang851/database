@@ -1,5 +1,8 @@
 #include "log/log_records/new_page_log.h"
 
+#include "table/table.h"
+#include "table/table_page.h"
+
 namespace huadb {
 
 NewPageLog::NewPageLog(lsn_t lsn, xid_t xid, lsn_t prev_lsn, oid_t oid, pageid_t prev_page_id, pageid_t page_id)
@@ -40,6 +43,22 @@ std::shared_ptr<NewPageLog> NewPageLog::DeserializeFrom(lsn_t lsn, const char *d
 
 void NewPageLog::Undo(BufferPool &buffer_pool, Catalog &catalog, LogManager &log_manager, lsn_t undo_next_lsn) {
   // LAB 2 BEGIN
+  if (!catalog.TableExists(oid_)) {
+    return;
+  }
+  const oid_t db_oid = catalog.GetDatabaseOid(oid_);
+  auto table = catalog.GetTable(oid_);
+  if (prev_page_id_ == NULL_PAGE_ID) {
+    // 回滚首个页面时断开首页指针；页内记录由后续 InsertLog 逆序撤销。
+    table->SetFirstPageId(NULL_PAGE_ID);
+    return;
+  }
+
+  auto page = buffer_pool.GetPage(db_oid, oid_, prev_page_id_);
+  TablePage table_page(page);
+  // 新页位于页链末尾，撤销时把前一页恢复为链尾。
+  table_page.SetNextPageId(NULL_PAGE_ID);
+  table_page.SetPageLSN(undo_next_lsn);
 }
 
 void NewPageLog::Redo(BufferPool &buffer_pool, Catalog &catalog, LogManager &log_manager) {
@@ -49,6 +68,23 @@ void NewPageLog::Redo(BufferPool &buffer_pool, Catalog &catalog, LogManager &log
   }
   // 根据日志信息进行重做
   // LAB 2 BEGIN
+  const oid_t db_oid = catalog.GetDatabaseOid(oid_);
+  auto table = catalog.GetTable(oid_);
+  if (prev_page_id_ == NULL_PAGE_ID) {
+    // 首次插入产生的页可能尚未刷盘，必须同时恢复 Table 的内存首页指针。
+    table->SetFirstPageId(page_id_);
+  } else {
+    auto prev_page = buffer_pool.GetPage(db_oid, oid_, prev_page_id_);
+    TablePage prev_table_page(prev_page);
+    prev_table_page.SetNextPageId(page_id_);
+    prev_table_page.SetPageLSN(lsn_);
+  }
+
+  auto page = buffer_pool.NewPage(db_oid, oid_, page_id_);
+  TablePage table_page(page);
+  // 新页初始化后继续按 LSN 顺序重放其后的 InsertLog。
+  table_page.Init();
+  table_page.SetPageLSN(lsn_);
 }
 
 oid_t NewPageLog::GetOid() const { return oid_; }

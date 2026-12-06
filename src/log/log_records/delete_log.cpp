@@ -1,5 +1,7 @@
 #include "log/log_records/delete_log.h"
 
+#include "table/table_page.h"
+
 namespace huadb {
 
 DeleteLog::DeleteLog(lsn_t lsn, xid_t xid, lsn_t prev_lsn, oid_t oid, pageid_t page_id, slotid_t slot_id)
@@ -43,6 +45,15 @@ void DeleteLog::Undo(BufferPool &buffer_pool, Catalog &catalog, LogManager &log_
   // 恢复删除的记录
   // 通过 catalog_ 获取 db_oid
   // LAB 2 BEGIN
+  if (!catalog.TableExists(oid_)) {
+    return;
+  }
+  const oid_t db_oid = catalog.GetDatabaseOid(oid_);
+  auto page = buffer_pool.GetPage(db_oid, oid_, page_id_);
+  TablePage table_page(page);
+  // 删除只修改记录头的 xmax_/deleted_，撤销时清除删除标记即可恢复旧版本。
+  table_page.UndoDeleteRecord(slot_id_);
+  table_page.SetPageLSN(undo_next_lsn);
 }
 
 void DeleteLog::Redo(BufferPool &buffer_pool, Catalog &catalog, LogManager &log_manager) {
@@ -52,6 +63,15 @@ void DeleteLog::Redo(BufferPool &buffer_pool, Catalog &catalog, LogManager &log_
   }
   // 根据日志信息进行重做
   // LAB 2 BEGIN
+  const oid_t db_oid = catalog.GetDatabaseOid(oid_);
+  auto page = buffer_pool.GetPage(db_oid, oid_, page_id_);
+  TablePage table_page(page);
+  if (table_page.GetPageLSN() >= lsn_) {
+    return;
+  }
+  // Redo Delete 重放删除标记；页面已包含该日志时不会再次修改。
+  table_page.DeleteRecord(slot_id_, xid_);
+  table_page.SetPageLSN(lsn_);
 }
 
 oid_t DeleteLog::GetOid() const { return oid_; }

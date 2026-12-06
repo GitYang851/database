@@ -5,6 +5,8 @@
 
 namespace huadb {
 
+class OperatorExpression;
+
 enum class JoinOrderAlgorithm { NONE, DP, GREEDY };
 static constexpr JoinOrderAlgorithm DEFAULT_JOIN_ORDER_ALGORITHM = JoinOrderAlgorithm::NONE;
 
@@ -20,6 +22,9 @@ class Optimizer {
   std::shared_ptr<Operator> PushDownProjection(std::shared_ptr<Operator> plan);
   std::shared_ptr<Operator> PushDownJoin(std::shared_ptr<Operator> plan);
   std::shared_ptr<Operator> PushDownSeqScan(std::shared_ptr<Operator> plan);
+  // 携带当前分支已收集的谓词，自顶向下递归完成谓词下推。
+  std::shared_ptr<Operator> PushDownWithPredicates(
+      std::shared_ptr<Operator> plan, std::vector<std::shared_ptr<OperatorExpression>> predicates);
 
   std::shared_ptr<Operator> ReorderJoin(std::shared_ptr<Operator> plan);
 

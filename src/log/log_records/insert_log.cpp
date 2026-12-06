@@ -1,5 +1,7 @@
 #include "log/log_records/insert_log.h"
 
+#include "table/table_page.h"
+
 namespace huadb {
 
 InsertLog::InsertLog(lsn_t lsn, xid_t xid, lsn_t prev_lsn, oid_t oid, pageid_t page_id, slotid_t slot_id,
@@ -72,6 +74,16 @@ void InsertLog::Undo(BufferPool &buffer_pool, Catalog &catalog, LogManager &log_
   // 将插入的记录删除
   // 通过 catalog_ 获取 db_oid
   // LAB 2 BEGIN
+  if (!catalog.TableExists(oid_)) {
+    // 表已删除时，旧日志对应的页面不再存在，可以安全跳过。
+    return;
+  }
+  const oid_t db_oid = catalog.GetDatabaseOid(oid_);
+  auto page = buffer_pool.GetPage(db_oid, oid_, page_id_);
+  TablePage table_page(page);
+  // Undo Insert 为插入版本设置删除事务，不移动槽位，保留物理位置供重做。
+  table_page.DeleteRecord(slot_id_, xid_);
+  table_page.SetPageLSN(undo_next_lsn);
 }
 
 void InsertLog::Redo(BufferPool &buffer_pool, Catalog &catalog, LogManager &log_manager) {
@@ -81,6 +93,16 @@ void InsertLog::Redo(BufferPool &buffer_pool, Catalog &catalog, LogManager &log_
   }
   // 根据日志信息进行重做
   // LAB 2 BEGIN
+  const oid_t db_oid = catalog.GetDatabaseOid(oid_);
+  auto page = buffer_pool.GetPage(db_oid, oid_, page_id_);
+  TablePage table_page(page);
+  // PageLSN 已覆盖该日志表示修改已经落盘或重放，直接跳过以保证幂等。
+  if (table_page.GetPageLSN() >= lsn_) {
+    return;
+  }
+  // 插入日志包含页面偏移和原始字节，可以重建槽数组及记录内容。
+  table_page.RedoInsertRecord(slot_id_, record_, page_offset_, record_size_);
+  table_page.SetPageLSN(lsn_);
 }
 
 oid_t InsertLog::GetOid() const { return oid_; }

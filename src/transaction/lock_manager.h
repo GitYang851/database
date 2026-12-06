@@ -1,5 +1,9 @@
 #pragma once
 
+#include <map>
+#include <tuple>
+#include <unordered_map>
+
 #include "common/types.h"
 
 namespace huadb {
@@ -36,6 +40,10 @@ class LockManager {
   LockType Upgrade(LockType self, LockType other) const;
 
   DeadlockType deadlock_type_ = DeadlockType::NONE;
+  // 表锁：oid -> (持锁事务 -> 锁类型)。
+  std::unordered_map<oid_t, std::unordered_map<xid_t, LockType>> table_locks_;
+  // 行锁：{oid, page_id, slot_id} -> (持锁事务 -> 锁类型)。
+  std::map<std::tuple<oid_t, pageid_t, slotid_t>, std::unordered_map<xid_t, LockType>> row_locks_;
 };
 
 }  // namespace huadb

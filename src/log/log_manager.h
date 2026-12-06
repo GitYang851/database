@@ -70,18 +70,22 @@ class LogManager {
   void Redo();
   // 恢复阶段，回滚所有活跃事务
   void Undo();
+  // 从日志缓存或磁盘读取指定 LSN 的日志
+  std::shared_ptr<LogRecord> ReadLog(lsn_t lsn);
 
   Disk &disk_;
   TransactionManager &transaction_manager_;
   std::shared_ptr<BufferPool> buffer_pool_;
   std::shared_ptr<Catalog> catalog_;
 
-  std::unordered_map<xid_t, lsn_t> att_;        // 活跃事务表
-  std::unordered_map<TablePageid, lsn_t> dpt_;  // 脏页表
+  // ATT: xid -> 该事务最后一条日志的 LSN，Rollback 沿日志链反向遍历。
+  std::unordered_map<xid_t, lsn_t> att_;
+  // DPT: 页面 -> 首次使该页变脏的 LSN，也就是恢复时该页的 recLSN。
+  std::unordered_map<TablePageid, lsn_t> dpt_;
 
   // 下一条日志的 lsn
   std::atomic<lsn_t> next_lsn_;
-  // 已经刷到磁盘的最大 lsn
+  // 大于该值的日志仍在 log_buffer_，否则需要从日志文件读取。
   lsn_t flushed_lsn_;
 
   std::list<std::shared_ptr<LogRecord>> log_buffer_;

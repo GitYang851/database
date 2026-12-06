@@ -1,6 +1,9 @@
 #include "table/table_page.h"
 
+#include <cstring>
 #include <sstream>
+
+#include "common/exceptions.h"
 
 namespace huadb {
 
@@ -30,6 +33,11 @@ void TablePage::Init() {
 slotid_t TablePage::InsertRecord(std::shared_ptr<Record> record, xid_t xid, cid_t cid) {
   // 在记录头添加事务信息（xid 和 cid）
   // LAB 3 BEGIN
+  // 每个版本都记录创建事务、创建命令以及删除事务的初始值。
+  record->SetDeleted(false);
+  record->SetXmin(xid);
+  record->SetXmax(NULL_XID);
+  record->SetCid(cid);
 
   // 维护 lower 和 upper 指针
   // 设置 slots 数组
@@ -37,17 +45,40 @@ slotid_t TablePage::InsertRecord(std::shared_ptr<Record> record, xid_t xid, cid_
   // 将 page 标记为 dirty
   // 返回插入的 slot id
   // LAB 1 BEGIN
-  return 0;
+  const db_size_t record_size = record->GetSize();
+  if (record_size > GetFreeSpaceSize()) {
+    throw DbException("Record does not fit in table page");
+  }
+
+  // Slot 数组从 lower_ 向后增长，记录从 upper_ 向前增长。
+  // 新记录的逻辑槽号就是当前记录数，物理位置由 upper_ 反向分配。
+  const slotid_t slot_id = GetRecordCount();
+  const db_size_t record_offset = *upper_ - record_size;
+  slots_[slot_id] = {record_offset, record_size};
+  record->SerializeTo(page_data_ + record_offset);
+
+  *lower_ += sizeof(Slot);
+  *upper_ = record_offset;
+  // 只有脏页才会被 BufferPool 写回磁盘。
+  page_->SetDirty();
+  return slot_id;
 }
 
 void TablePage::DeleteRecord(slotid_t slot_id, xid_t xid) {
   // 更改实验 1 的实现，改为通过 xid 标记删除
   // LAB 3 BEGIN
+  if (slot_id >= GetRecordCount()) {
+    throw DbException("Invalid slot id in TablePage::DeleteRecord");
+  }
 
-  // 将 slot_id 对应的 record 标记为删除
-  // 可使用 Record::DeserializeHeaderFrom 函数读取记录头
-  // 将 page 标记为 dirty
-  // LAB 1 BEGIN
+  Record record;
+  record.DeserializeHeaderFrom(page_data_ + slots_[slot_id].offset_);
+  // MVCC 删除只写入删除事务 ID，不移动记录，也不回收槽位。
+  // deleted_ 保留给系统表和旧接口使用；用户表可见性以 xmax_ 为准。
+  record.SetDeleted(true);
+  record.SetXmax(xid);
+  record.SerializeHeaderTo(page_data_ + slots_[slot_id].offset_);
+  page_->SetDirty();
 }
 
 void TablePage::UpdateRecordInPlace(const Record &record, slotid_t slot_id) {
@@ -59,16 +90,32 @@ std::shared_ptr<Record> TablePage::GetRecord(Rid rid, const ColumnList &column_l
   // 根据 slot_id 获取 record
   // 新建 record 并设置 rid
   // LAB 1 BEGIN
-  return nullptr;
+  if (rid.slot_id_ >= GetRecordCount()) {
+    throw DbException("Invalid slot id in TablePage::GetRecord");
+  }
+
+  const Slot &slot = slots_[rid.slot_id_];
+  // Slot 只保存物理偏移和长度，反序列化时依靠表 Schema 恢复各列。
+  Record record;
+  record.DeserializeFrom(page_data_ + slot.offset_, column_list);
+  record.SetRid(rid);
+  return std::make_shared<Record>(std::move(record));
 }
 
 void TablePage::UndoDeleteRecord(slotid_t slot_id) {
   // 修改 undo delete 的逻辑
   // LAB 3 BEGIN
+  if (slot_id >= GetRecordCount()) {
+    throw DbException("Invalid slot id in TablePage::UndoDeleteRecord");
+  }
 
-  // 清除记录的删除标记
-  // 将页面设为 dirty
-  // LAB 2 BEGIN
+  Record record;
+  record.DeserializeHeaderFrom(page_data_ + slots_[slot_id].offset_);
+  // 回滚删除等价于清除删除事务标记，原版本重新变为可见。
+  record.SetDeleted(false);
+  record.SetXmax(NULL_XID);
+  record.SerializeHeaderTo(page_data_ + slots_[slot_id].offset_);
+  page_->SetDirty();
 }
 
 void TablePage::RedoInsertRecord(slotid_t slot_id, char *raw_record, db_size_t page_offset, db_size_t record_size) {
@@ -76,6 +123,21 @@ void TablePage::RedoInsertRecord(slotid_t slot_id, char *raw_record, db_size_t p
   // 注意维护 lower 和 upper 指针，以及 slots 数组
   // 将页面设为 dirty
   // LAB 2 BEGIN
+  if (slot_id > GetRecordCount() || page_offset + record_size > DB_PAGE_SIZE) {
+    throw DbException("Invalid record position in TablePage::RedoInsertRecord");
+  }
+
+  if (slot_id == GetRecordCount()) {
+    // 顺序重放正常插入时，新记录使用下一个空槽；已有槽位则只覆盖原位置。
+    *lower_ += sizeof(Slot);
+  }
+  slots_[slot_id] = {page_offset, record_size};
+  memcpy(page_data_ + page_offset, raw_record, record_size);
+  if (*upper_ > page_offset) {
+    // 重放是从旧到新进行的，页面高水位取所有已重放记录的最小偏移。
+    *upper_ = page_offset;
+  }
+  page_->SetDirty();
 }
 
 db_size_t TablePage::GetRecordCount() const { return (*lower_ - PAGE_HEADER_SIZE) / sizeof(Slot); }
