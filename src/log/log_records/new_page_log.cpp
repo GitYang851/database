@@ -76,11 +76,29 @@ void NewPageLog::Redo(BufferPool &buffer_pool, Catalog &catalog, LogManager &log
   } else {
     auto prev_page = buffer_pool.GetPage(db_oid, oid_, prev_page_id_);
     TablePage prev_table_page(prev_page);
-    prev_table_page.SetNextPageId(page_id_);
-    prev_table_page.SetPageLSN(lsn_);
+    // 前驱页可能已经落盘并包含更高 LSN 的修改，不能回退 PageLSN。
+    if (prev_table_page.GetPageLSN() < lsn_) {
+      prev_table_page.SetNextPageId(page_id_);
+      prev_table_page.SetPageLSN(lsn_);
+    }
   }
 
-  auto page = buffer_pool.NewPage(db_oid, oid_, page_id_);
+  std::shared_ptr<Page> page;
+  bool needs_init = true;
+  try {
+    // 页面可能已经在崩溃前刷盘；优先读取并检查 PageLSN。
+    page = buffer_pool.GetPage(db_oid, oid_, page_id_);
+    TablePage existing_page(page);
+    needs_init = existing_page.GetPageLSN() < lsn_;
+  } catch (const DbException &) {
+    // 文件尚未包含该页时，GetPage 读取失败，需要新建内存页面。
+    page = buffer_pool.NewPage(db_oid, oid_, page_id_);
+  }
+
+  if (!needs_init) {
+    return;
+  }
+
   TablePage table_page(page);
   // 新页初始化后继续按 LSN 顺序重放其后的 InsertLog。
   table_page.Init();

@@ -26,6 +26,7 @@ class Arithmetic : public OperatorExpression {
   }
 
   std::string ToString() const override { return fmt::format("{} {} {}", children_[0], type_, children_[1]); }
+  ArithmeticType GetArithmeticType() const { return type_; }
 
  private:
   ArithmeticType type_;

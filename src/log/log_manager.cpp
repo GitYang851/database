@@ -286,7 +286,14 @@ void LogManager::Analyze() {
     }
   }
 
-  xid_t max_xid = 0;
+  // control 文件可能滞后；同时考虑启动时读到的事务号和检查点中的活跃事务。
+  xid_t max_xid = transaction_manager_.GetNextXid() > 0 ? transaction_manager_.GetNextXid() - 1 : 0;
+  for (const auto &[active_xid, last_lsn] : att_) {
+    (void)last_lsn;
+    if (active_xid != NULL_XID && active_xid != DDL_XID && active_xid > max_xid) {
+      max_xid = active_xid;
+    }
+  }
   lsn_t lsn = scan_lsn;
   while (lsn < next_lsn_) {
     // 检查点之后继续正序扫描：BEGIN 加入 ATT，提交/回滚移除 ATT，
@@ -324,7 +331,10 @@ void LogManager::Analyze() {
         break;
       }
       case LogType::NEW_PAGE: {
-        att_[xid] = lsn;
+        // DDL 建页不进入活动事务表；DDL_XID 不应在恢复阶段被 Undo。
+        if (xid != NULL_XID && xid != DDL_XID) {
+          att_[xid] = lsn;
+        }
         auto new_page_log = std::dynamic_pointer_cast<NewPageLog>(log_record);
         const TablePageid page{new_page_log->GetOid(), new_page_log->GetPageId()};
         if (dpt_.find(page) == dpt_.end()) {

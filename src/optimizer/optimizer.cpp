@@ -13,6 +13,7 @@
 #include "operators/expressions/expressions.h"
 #include "operators/filter_operator.h"
 #include "operators/nested_loop_join_operator.h"
+#include "operators/orderby_operator.h"
 #include "operators/projection_operator.h"
 #include "operators/seqscan_operator.h"
 
@@ -184,6 +185,36 @@ ExpressionPtr RewriteForRecord(const ExpressionPtr &expr, const ColumnList &colu
       }
       return std::make_shared<Logic>(logic->GetLogicType(), RewriteForRecord(logic->children_[0], columns),
                                      RewriteForRecord(logic->children_[1], columns));
+    }
+    case OperatorExpressionType::ARITHMETIC: {
+      auto arithmetic = std::dynamic_pointer_cast<Arithmetic>(expr);
+      return std::make_shared<Arithmetic>(arithmetic->GetArithmeticType(),
+                                          RewriteForRecord(arithmetic->children_[0], columns),
+                                          RewriteForRecord(arithmetic->children_[1], columns));
+    }
+    case OperatorExpressionType::TYPE_CAST: {
+      auto cast = std::dynamic_pointer_cast<TypeCast>(expr);
+      return std::make_shared<TypeCast>(cast->cast_type_, RewriteForRecord(cast->arg_, columns));
+    }
+    case OperatorExpressionType::NULL_TEST: {
+      auto null_test = std::dynamic_pointer_cast<NullTest>(expr);
+      return std::make_shared<NullTest>(null_test->is_null_, RewriteForRecord(null_test->arg_, columns));
+    }
+    case OperatorExpressionType::FUNC_CALL: {
+      auto call = std::dynamic_pointer_cast<FuncCall>(expr);
+      std::vector<ExpressionPtr> args;
+      for (const auto &arg : call->args_) {
+        args.push_back(RewriteForRecord(arg, columns));
+      }
+      return std::make_shared<FuncCall>(call->function_name_, std::move(args));
+    }
+    case OperatorExpressionType::LIST: {
+      auto list = std::dynamic_pointer_cast<List>(expr);
+      std::vector<ExpressionPtr> values;
+      for (const auto &value : list->exprs_) {
+        values.push_back(RewriteForRecord(value, columns));
+      }
+      return std::make_shared<List>(std::move(values));
     }
     default:
       return expr;
@@ -653,6 +684,42 @@ std::shared_ptr<Operator> Optimizer::ReorderJoin(std::shared_ptr<Operator> plan)
       return reordered;
     }
   }
+
+  if (plan->GetType() == OperatorType::PROJECTION) {
+    auto projection = std::dynamic_pointer_cast<ProjectionOperator>(plan);
+    projection->children_[0] = ReorderJoin(projection->children_[0]);
+    // 连接重排改变宽记录列顺序，必须按列名重新计算 Projection 的局部下标。
+    for (auto &expr : projection->exprs_) {
+      expr = RewriteForRecord(expr, projection->children_[0]->OutputColumns());
+    }
+    return projection;
+  }
+
+  if (plan->GetType() == OperatorType::FILTER) {
+    auto filter = std::dynamic_pointer_cast<FilterOperator>(plan);
+    filter->children_[0] = ReorderJoin(filter->children_[0]);
+    filter->predicate_ = RewriteForRecord(filter->predicate_, filter->children_[0]->OutputColumns());
+    filter->column_list_ = CopyColumns(filter->children_[0]->OutputColumns());
+    return filter;
+  }
+
+  if (plan->GetType() == OperatorType::ORDERBY) {
+    auto order_by = std::dynamic_pointer_cast<OrderByOperator>(plan);
+    order_by->children_[0] = ReorderJoin(order_by->children_[0]);
+    for (auto &[type, expr] : order_by->order_bys_) {
+      (void)type;
+      expr = RewriteForRecord(expr, order_by->children_[0]->OutputColumns());
+    }
+    order_by->column_list_ = CopyColumns(order_by->children_[0]->OutputColumns());
+    return order_by;
+  }
+
+  if (plan->GetType() == OperatorType::LIMIT || plan->GetType() == OperatorType::LOCK_ROWS) {
+    plan->children_[0] = ReorderJoin(plan->children_[0]);
+    plan->column_list_ = CopyColumns(plan->children_[0]->OutputColumns());
+    return plan;
+  }
+
   for (auto &child : plan->children_) {
     child = ReorderJoin(child);
   }
